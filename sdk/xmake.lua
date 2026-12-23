@@ -194,6 +194,7 @@ toolchain("cheriot-clang", function ()
 	set_toolset("objdump", "llvm-objdump")
 	set_toolset("strip", "llvm-strip")
 	set_toolset("as", "clang")
+	set_toolset("ar", "llvm-ar")
 	set_toolset("cargo", "cargo")
 
 	--Set up the flags that we need.
@@ -254,7 +255,7 @@ toolchain("cheriot-clang", function ()
 			"-Ctarget-cpu=" .. cpu,
 			-- We also set the opt-level here, because we set the default optimisation level to "smallest", which means `s` for Rust.
 			-- For now, however, we're mostly using `3`. We will start using `z` after sorting out some issues it causes.
-			"-C opt-level=3"
+			"-Copt-level=3"
 		}
 		self:add("rccargoflags", { default_rc_cargo_flags })
 
@@ -263,7 +264,7 @@ toolchain("cheriot-clang", function ()
 			"--target=" .. rust_target,
 			-- We also set the opt-level here, because we set the default optimisation level to "smallest", which means `s` for Rust.
 			-- For now, however, we're mostly using `3`. We will start using `z` after sorting out some issues it causes.
-			"-C opt-level=3"
+			"-Copt-level=3"
 		})
 		self:add("rcflags", { default_rc_flags })
 	end)
@@ -1728,149 +1729,147 @@ end)
 -- Internally, it "just" calls `cargo` passing the path to the Cargo.toml relative to this rule,
 -- makes it compile the crate to a static library and wires up the target to add the resulting
 -- library to the object files to link to produce the final target.
-rule("cheriot.rust.crate", function()
-	set_sourcekinds("cheriot_rust_crate")
 
-	-- Invoke `cargo` to build the crate with the given manifest path using the selected `rustc` compiler.
-	-- Then, add the resulting static library file as an object file for the target, which will be picked up during linking.
-	on_build_file(function(target, sourcefile, opt)
-		import("lib.detect.find_tool")
-		import("utils.progress")
-		import("core.base.json")
-		import("core.project.config")
+rule(
+    "cheriot.rust.crate",
+    function()
+        set_sourcekinds("cheriot_rust_crate", {objectfiles = false})
 
-		-- Search cargo in the sdk path.
-		local cargo = target:tool("cargo")
+        -- Invoke `cargo` to build the crate with the given manifest path using the selected `rustc` compiler.
+        -- Then, add the resulting static library file as an object file for the target, which will be picked up during linking.
+        on_build_file(
+            function(target, sourcefile, opt)
+                import("utils.progress")
+                import("core.base.json")
+                import("core.project.config")
 
-		-- If it wasn't found in the sdk, search using `find_tool`.
-		if not cargo then
-			cargo = find_tool("cargo")
-			if cargo then
-				cargo = cargo.program
-			end
-		end
+                local rust =
+                    import(
+                    "rust",
+                    {
+                        anonymous = true,
+                        rootdir = path.join(os.scriptdir(), "xmake")
+                    }
+                )
 
-		assert(
-			cargo,
-			"No `cargo` binary was found. Please install `cargo`: https://doc.rust-lang.org/cargo/getting-started/installation.html"
-		)
+                local rc = target:compiler("rc")
+                assert(rc, "No `rustc` compiler was set.")
 
-		local rc = target:compiler("rc")
-		assert(rc, "No `rustc` compiler was set.")
+                local cargo = rust.resolve_cargo(target)
+                local build_dir = path.join(config.builddir({absolute = true}), ".objs", "rust")
 
-		-- We won't check for depfiles here: cargo will take care of that for us.
-		local manifest_path = path.absolute(sourcefile)
+                -- Resolve some important info about the current crate.
+                local manifest_path = path.absolute(sourcefile)
+                local crate_name = rust.crate_name(cargo, manifest_path)
+                local crate_id = rust.crate_id(cargo, manifest_path)
+                local crate_deps = rust.crate_dependencies(cargo, manifest_path)
+                local deps_compartments =  target:fileconfig(sourcefile).deps_compartments  or {}
 
-		local flags = { "metadata", "--no-deps", "--format-version=1", "--manifest-path=" .. manifest_path }
-		local cmd = cargo .. table.concat(flags, " ")
-		local crate_metadata, errdata = os.iorunv(cargo, flags)
+                -- Resolve compartments ascriptions.
+                rust.resolve_compartment_deps(crate_deps, deps_compartments)
 
-		assert(not errdata or errdata == "", "failed to run `" .. cmd .. " :\n" .. errdata)
+                local maybe_crate_compartment = nil
+                if target:get("cheriot.type") == "compartment" then
+                    maybe_crate_compartment = target:get("cheriot.compartment") or target:name()
+                end
 
-		local crate_metadata = json.decode(crate_metadata:trim())
-		assert(crate_metadata["packages"], "Invalid Cargo.toml format. Does it have a `[package]` section?")
+                local target_crate = {
+                    manifest_path = manifest_path,
+                    cheriot_compartment = maybe_crate_compartment,
+                    package_id = crate_id,
+                    extern_name = crate_name
+                }
 
-		local crate_name = nil
-		for _, v in ipairs(crate_metadata["packages"]) do
-			local name = v["name"]
-			if name then
-				crate_name = name
-				break
-			end
-		end
+                -- Generate the rustc wrapper that will inject the `-Zcheriot-compartment` flag when needed.
+                local all_crates = table.copy(crate_deps)
+                table.insert(all_crates, target_crate)
+                local rustc_wrapper_path = rust.generate_rustc_wrapper(all_crates, build_dir, target)
 
-		assert(
-			crate_name,
-			"Invalid Cargo.toml format. Does it have a `[package]` section with a `name = ` for the package?"
-		)
-		local build_dir = path.join(path.directory(target:objectfile("foo")), crate_name)
+                -- We need to find the current toolchain to see if there are cargo/rc+cargo flags.
+                local toolchain = target:toolchain("cheriot-clang")
+                assert(toolchain, "No toolchain found!")
 
-		progress.show(opt.progress, "${color.build.object}compiling.$(mode) crate %s", crate_name)
+                local rustflags = table.copy(toolchain:get("rccargoflags") or {})
 
-		-- We need to find the current toolchain to see if there are cargo/rc+cargo flags.
-		local toolchain_name = target:get("toolchains")
-		local toolchain = nil
-		for _, t in pairs(target:toolchains()) do
-			if t:name() == toolchain_name then
-				toolchain = t
-				break
-			end
-		end
-		assert(toolchain, "No toolchain found!")
+                -- Add flags from the user for the rustc invocation, if any.
+                local userflags = target:values("cheriot.rust.crate.rcflags")
+                if userflags then
+                    table.join2(rustflags, userflags)
+                end
 
-		local rustflags = toolchain:get("rccargoflags") or {}
+                local cargoflags =
+                    table.join(
+                    {
+                        "build",
+                        "--target-dir=" .. build_dir,
+                        "--manifest-path=" .. manifest_path,
+                        "--message-format=json"
+                    },
+                    toolchain:get("cargoflags")
+                )
 
-		-- Add flags from the user, if any.
-		local userflags = target:values("cheriot.rust.crate.rcflags")
-		if userflags then
-			if type(userflags) == "table" then
-				table.join(rustflags, userflags)
-			end
+                -- Add flags from the user for the cargo invocation, if any.
+                local userflags = target:values("cheriot.rust.crate.cargoflags")
+                if userflags then
+                    table.join2(cargoflags, userflags)
+                end
 
-			if type(userflags) == "string" then
-				table.insert(rustflags, userflags)
-			end
-		end
+                local crate_build_mode
 
-		local cargoflags = table.join(
-			{ "build", "--target-dir=" .. build_dir, "--manifest-path=" .. manifest_path },
-			toolchain:get("cargoflags")
-		)
+                if is_mode("release") then
+                    table.insert(cargoflags, "--release")
+                    crate_build_mode = "release"
+                else
+                    crate_build_mode = "debug"
+                end
 
-		-- Add flags from the user, if any.
-		local userflags = target:values("cheriot.rust.crate.cargoflags")
-		if userflags then
-			if type(userflags) == "table" then
-				table.join(cargoflags, userflags)
-			end
+                local envs = {
+                    RUSTC = rc:program(),
+                    CARGO_ENCODED_RUSTFLAGS = table.concat(rustflags, "\x1f"),
+                    RUSTC_WRAPPER = rustc_wrapper_path
+                }
 
-			if type(userflags) == "string" then
-				table.insert(cargoflags, userflags)
-			end
-		end
+                progress.show(opt.progress, "${color.build.object}compiling.$(mode) crate %s", crate_name)
+                vprint("RUSTC=%s CARGO_ENCODED_RUSTFLAGS=%s RUSTWRAPPER=%s %s %s", envs.RUSTC, envs.CARGO_ENCODED_RUSTFLAGS, envs.RUSTC_WRAPPER, cargo, os.args(cargoflags))
 
-		local crate_build_mode
+                local outfile = os.tmpfile()
+                local errfile = os.tmpfile()
+                local exit_code = os.execv(cargo, cargoflags, { envs = envs, stdout = outfile, stderr = errfile, try = true })
+                local outdata = io.readfile(outfile) or ""
+                local errdata = io.readfile(errfile) or ""
+                os.tryrm(outfile)
+                os.tryrm(errfile)
 
-		if is_mode("release") then
-			table.insert(cargoflags, "--release")
-			crate_build_mode = "release"
-		else
-			crate_build_mode = "debug"
-		end
+                local cargo_info = rust.parse_cargo_build_output(outdata)
 
-		local rustflags_str = table.concat(rustflags, " ")
-		local cmd = string.format(
-			'RUSTC="%s" RUSTFLAGS="%s" %s %s',
-			rc:program(),
-			rustflags_str,
-			cargo,
-			table.concat(cargoflags, " ")
-		)
+                -- rustc's diagnostics (errors and warnings) arrive as JSON on stdout; cargo's own messages on stderr.
+                local diagnostics = {}
+                for _, msg in ipairs(cargo_info["compiler-message"] or {}) do
+                    local rendered = msg["message"] and msg["message"]["rendered"]
+                    if rendered and rendered ~= json.null then
+                        table.insert(diagnostics, rendered)
+                    end
+                end
 
-		vprint(cmd)
+                if exit_code ~= 0 then
+                    raise("cargo failed to build crate %s (exit code %s):\n%s%s",
+                        crate_name, tostring(exit_code), table.concat(diagnostics), errdata)
+                elseif #diagnostics > 0 then
+                    print(table.concat(diagnostics))
+                end
 
-		local outdata, errdata =
-				os.iorunv(cargo, cargoflags, { envs = { RUSTC = rc:program(), RUSTFLAGS = rustflags_str } })
-
-		assert(
-			errdata == nil or errdata == "" or errdata:match("Finished") or (not errdata:match("error")),
-			"failed to compile  " .. sourcefile .. ":\n" .. errdata
-		)
-
-		-- Add the resulting static library to the objectfiles() of the target and remove any Cargo.toml.o that might appear there.
-		local library_path = path.join(
-			build_dir,
-			toolchain:get("cheriot.rust.target"),
-			crate_build_mode,
-			"lib" .. string.gsub(crate_name, "-", "_") .. ".a"
-		)
-		table.insert(target:objectfiles(), library_path)
-		for i, v in ipairs(target:objectfiles()) do
-			if v:match("Cargo.toml.o") then
-				target:objectfiles()[i] = nil
-			end
-		end
-	end)
-end)
+                local unpack_dir = path.join(build_dir, "unpacked")
+                local objfiles_to_link =
+                    rust.resolve_build_objfiles(target_crate, crate_deps, cargo_info, target:tool("ar"), unpack_dir)
+                local stdlib_objfiles =
+                    rust.resolve_std_objfiles(
+                    {core = true, alloc = true, compiler_builtins = true},
+                    rc
+                )
+                table.join2(target:objectfiles(), objfiles_to_link, stdlib_objfiles)
+            end
+        )
+    end
+)
 
 includes("lib/")
