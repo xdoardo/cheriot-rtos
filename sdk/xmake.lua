@@ -1872,4 +1872,24 @@ rule(
     end
 )
 
+-- Add a rust crate to the target.
+function add_rust_crate(manifest_path, opts)
+	local deps_compartments = (opts or {}).deps_compartments or {}
+	local absolute_deps_compartments = {}
+
+	for k, v in pairs(deps_compartments) do
+		-- Not every key will be a path to a Rust manifest.
+		if k:find("Cargo.toml") then
+			absolute_deps_compartments[path.absolute(k)] = v
+		else
+			absolute_deps_compartments[k] = v
+		end
+	end
+
+	add_files(path.absolute(manifest_path),  {
+        sourcekind = "cheriot_rust_crate",
+        deps_compartments = absolute_deps_compartments,
+    })
+end
+
 includes("lib/")
